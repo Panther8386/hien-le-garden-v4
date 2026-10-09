@@ -18,6 +18,7 @@ import { createGitObjectResolver, runGitProcess } from '../../scripts/ai/git-obj
 import {
   CI_SNAPSHOT_ENVELOPE,
   EVIDENCE_KINDS,
+  MAX_REFS,
   REPO_LINE_MAX_BYTES,
   createEvidenceVerifier,
 } from '../../scripts/ai/verify-evidence.mjs';
@@ -756,7 +757,12 @@ test('verifyAll: an empty evidence list is never VERIFIED', () => {
   assert.equal(r.code, 'E_EVIDENCE_NONE');
   assert.deepEqual(r.results, []);
   assert.ok(Object.isFrozen(r));
-  for (const bad of [undefined, null, {}, 'refs', { length: 0 }]) assert.throws(() => verifier.verifyAll(bad), TypeError);
+  // Non-arrays (including array-likes) are a frozen ERROR aggregate, never an empty success.
+  for (const bad of [undefined, null, {}, 'refs', { length: 0 }, { length: 1, 0: file('same.txt') }]) {
+    const r = verifier.verifyAll(bad);
+    assert.deepEqual([r.status, r.code, r.results.length], ['ERROR', 'E_EVIDENCE_COLLECTION_INVALID', 0]);
+    assert.ok(Object.isFrozen(r) && Object.isFrozen(r.results) && Object.isFrozen(r.counts));
+  }
 });
 
 test('verifyAll: precedence ERROR > INVALID > UNVERIFIABLE > VERIFIED, input order and counts kept', () => {
@@ -898,14 +904,16 @@ test('F1: prototype-inherited values are never trusted', () => {
     }
   }
   assert.deepEqual(pick(verifier.verify(new Ref())), ['INVALID', 'E_EVIDENCE_REF_INVALID']);
-  // Prototype pollution cannot supply a missing field.
+  // Prototype pollution cannot supply a missing field: the environment guard fails closed.
+  let polluted;
   Object.prototype.commit = C2;
   try {
-    assert.deepEqual(pick(verifier.verify({ kind: 'git_commit' })), ['INVALID', 'E_EVIDENCE_SHA_INVALID']);
-    assert.deepEqual(pick(verifier.verify({ kind: 'repo_file', path: 'same.txt' })), ['INVALID', 'E_EVIDENCE_SHA_INVALID']);
+    polluted = [verifier.verify({ kind: 'git_commit' }), verifier.verify({ kind: 'repo_file', path: 'same.txt' })];
   } finally {
     delete Object.prototype.commit;
   }
+  for (const r of polluted) assert.deepEqual(pick(r), ['ERROR', 'E_EVIDENCE_ENVIRONMENT_TAMPERED']);
+  assert.deepEqual(pick(verifier.verify({ kind: 'git_commit' })), ['INVALID', 'E_EVIDENCE_SHA_INVALID']);
 });
 
 test('F1: only flat JSON primitives are accepted; ordinary JSON refs still verify', () => {
@@ -1100,9 +1108,11 @@ test('verifyAll: an unreadable element is a per-item ERROR and keeps its positio
   assert.deepEqual(all.results.map((r) => [r.status, r.code]), [['VERIFIED', null], ['ERROR', 'E_EVIDENCE_REF_UNREADABLE'], ['VERIFIED', null]]);
 });
 
-test('last resort: a resolver result whose fields throw is ERROR E_EVIDENCE_INTERNAL, never VERIFIED', () => {
+test('resolver answers with accessor fields are malformed and the accessor never runs', () => {
+  let invoked = 0;
   const throwing = () => ({
     get ok() {
+      invoked++;
       throw new Error('field');
     },
   });
@@ -1113,6 +1123,981 @@ test('last resort: a resolver result whose fields throw is ERROR E_EVIDENCE_INTE
     ['resolveCommitTree', diff(null)],
   ]) {
     const { v } = spyVerifier({ [method]: throwing });
-    assert.deepEqual(v.verify(ref), { status: 'ERROR', code: 'E_EVIDENCE_INTERNAL', kind: ref.kind }, method);
+    assert.deepEqual(v.verify(ref), { status: 'ERROR', code: 'E_EVIDENCE_RESOLVER_MALFORMED', kind: ref.kind }, method);
   }
+  assert.equal(invoked, 0);
+});
+
+// ---------------------------------------------------------------- A3.5b.2R.1: evidence collections
+
+const INVALID_REF = () => ({ kind: 'git_commit', commit: C1 }); // SHA mismatch: INVALID
+const UNVERIFIABLE_REF = () => ({ kind: 'http_probe' });
+const ERROR_REF = () => {
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  return proxy; // unreadable: ERROR
+};
+// Verifier whose Git answers are instant, for large collections (git_commit refs are VERIFIED).
+function fastVerifier() {
+  return createEvidenceVerifier({
+    repoRoot: repo.dir,
+    expectedCommit: C2,
+    expectedBase: C1,
+    resolver: {
+      resolveCommit: (c) => ({ ok: true, commit: c }),
+      resolveRegularBlob: () => ({ ok: false, code: 'E_GIT_FAILED' }),
+      readBlob: () => ({ ok: false, code: 'E_GIT_FAILED' }),
+      resolveCommitTree: () => ({ ok: false, code: 'E_GIT_FAILED' }),
+    },
+  });
+}
+const VERIFIED_REF = () => ({ kind: 'git_commit', commit: C2 });
+// Proxy over a real array that reports `length` as given and counts reads.
+function lengthProxy(items, length) {
+  const reads = { length: 0, index: 0 };
+  const proxy = new Proxy(items, {
+    get(t, k) {
+      if (k === 'length') {
+        reads.length++;
+        return typeof length === 'function' ? length(reads.length) : length;
+      }
+      if (typeof k === 'string' && /^[0-9]+$/.test(k)) reads.index++;
+      return t[k];
+    },
+  });
+  return { proxy, reads };
+}
+const rejected = (r, code) => {
+  assert.equal(r.status, 'ERROR');
+  assert.equal(r.code, code);
+  assert.equal(r.results.length, 0);
+  assert.ok(Object.isFrozen(r) && Object.isFrozen(r.results) && Object.isFrozen(r.counts));
+};
+
+test('M-1: a Proxy with one INVALID ref and a malformed length is never VERIFIED', () => {
+  assert.equal(verifier.verifyAll([INVALID_REF()]).status, 'INVALID', 'fixture');
+  for (const length of [-1, NaN, undefined, null, 'abc', '1', 1.5, -0.5, true, {}, 1n]) {
+    const { proxy, reads } = lengthProxy([INVALID_REF()], length);
+    const r = verifier.verifyAll(proxy);
+    assert.notEqual(r.status, 'VERIFIED', String(length));
+    rejected(r, 'E_EVIDENCE_COLLECTION_INVALID');
+    assert.equal(reads.length, 1);
+    assert.equal(reads.index, 0, 'no element is read for a rejected collection');
+  }
+});
+
+test('L-1: oversized lengths are rejected before any element is read or allocated', () => {
+  for (const length of [MAX_REFS + 1, 2 ** 32 - 1, Number.MAX_SAFE_INTEGER]) {
+    const { proxy, reads } = lengthProxy([VERIFIED_REF()], length);
+    rejected(verifier.verifyAll(proxy), 'E_EVIDENCE_COLLECTION_TOO_LARGE');
+    assert.equal(reads.index, 0);
+  }
+  for (const length of [Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1, 2 ** 53]) {
+    const { proxy, reads } = lengthProxy([VERIFIED_REF()], length);
+    rejected(verifier.verifyAll(proxy), 'E_EVIDENCE_COLLECTION_INVALID');
+    assert.equal(reads.index, 0);
+  }
+  // A real, sparse array of the maximum array length is also rejected without iteration.
+  rejected(verifier.verifyAll(new Array(2 ** 32 - 1)), 'E_EVIDENCE_COLLECTION_TOO_LARGE');
+  const over = [];
+  over.length = MAX_REFS + 1;
+  rejected(verifier.verifyAll(over), 'E_EVIDENCE_COLLECTION_TOO_LARGE');
+});
+
+test('L-1: huge lengths stay bounded in a memory-limited child process', () => {
+  const moduleUrl = pathToFileURL(fileURLToPath(new URL('../../scripts/ai/verify-evidence.mjs', import.meta.url))).href;
+  const script = `
+    const { createEvidenceVerifier } = await import(${JSON.stringify(moduleUrl)});
+    const v = createEvidenceVerifier({ repoRoot: '.', expectedCommit: '${C2}' });
+    const out = [];
+    for (const n of [2 ** 32 - 1, 1e9, Number.MAX_SAFE_INTEGER, Infinity]) {
+      const p = new Proxy([], { get: (t, k) => (k === 'length' ? n : t[k]) });
+      const r = v.verifyAll(p);
+      out.push(r.status + ':' + r.code + ':' + r.results.length);
+    }
+    const real = v.verifyAll(new Array(2 ** 32 - 1));
+    out.push(real.status + ':' + real.code + ':' + real.results.length);
+    console.log(out.join(','));
+  `;
+  const started = Date.now();
+  const child = execFileSync(process.execPath, ['--max-old-space-size=32', '--input-type=module', '-e', script], {
+    encoding: 'utf8',
+    timeout: 30_000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  assert.equal(
+    child.trim(),
+    [
+      'ERROR:E_EVIDENCE_COLLECTION_TOO_LARGE:0',
+      'ERROR:E_EVIDENCE_COLLECTION_TOO_LARGE:0',
+      'ERROR:E_EVIDENCE_COLLECTION_TOO_LARGE:0',
+      'ERROR:E_EVIDENCE_COLLECTION_INVALID:0',
+      'ERROR:E_EVIDENCE_COLLECTION_TOO_LARGE:0',
+    ].join(','),
+  );
+  assert.ok(Date.now() - started < 30_000);
+});
+
+test('MAX_REFS: exactly MAX_REFS refs are verified; one more is rejected', () => {
+  assert.equal(MAX_REFS, 1024);
+  const v = fastVerifier();
+  const full = Array.from({ length: MAX_REFS }, VERIFIED_REF);
+  const ok = v.verifyAll(full);
+  assert.equal(ok.status, 'VERIFIED');
+  assert.equal(ok.results.length, MAX_REFS);
+  assert.equal(ok.counts.VERIFIED, MAX_REFS);
+  full.push(VERIFIED_REF());
+  rejected(v.verifyAll(full), 'E_EVIDENCE_COLLECTION_TOO_LARGE');
+});
+
+test('aggregate: empty, single and mixed collections', () => {
+  const v = fastVerifier();
+  const empty = v.verifyAll([]);
+  assert.deepEqual([empty.status, empty.code, empty.results.length], ['UNVERIFIABLE', 'E_EVIDENCE_NONE', 0]);
+  assert.deepEqual([v.verifyAll([VERIFIED_REF()]).status, v.verifyAll([VERIFIED_REF()]).code], ['VERIFIED', null]);
+  assert.equal(v.verifyAll([INVALID_REF()]).status, 'INVALID');
+  assert.equal(v.verifyAll([UNVERIFIABLE_REF()]).status, 'UNVERIFIABLE');
+  assert.equal(v.verifyAll([ERROR_REF()]).status, 'ERROR');
+  const mixed = v.verifyAll([VERIFIED_REF(), UNVERIFIABLE_REF(), INVALID_REF(), ERROR_REF()]);
+  assert.equal(mixed.status, 'ERROR');
+  assert.deepEqual({ ...mixed.counts }, { VERIFIED: 1, INVALID: 1, UNVERIFIABLE: 1, ERROR: 1 });
+});
+
+test('aggregate invariant: VERIFIED iff non-empty and every result is VERIFIED (randomized)', () => {
+  const v = fastVerifier();
+  const makers = [VERIFIED_REF, INVALID_REF, UNVERIFIABLE_REF, ERROR_REF, null];
+  let seed = 0x5eed;
+  const rand = (n) => {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    return seed % n;
+  };
+  for (let round = 0; round < 300; round++) {
+    const length = rand(7);
+    const refs = [];
+    refs.length = length;
+    for (let i = 0; i < length; i++) {
+      const make = makers[rand(makers.length)];
+      if (make) refs[i] = make(); // null maker leaves a hole
+    }
+    const r = v.verifyAll(refs);
+    assert.equal(r.results.length, length);
+    const statuses = r.results.map((x) => x.status);
+    const expected =
+      length === 0 ? 'UNVERIFIABLE'
+        : statuses.includes('ERROR') ? 'ERROR'
+          : statuses.includes('INVALID') ? 'INVALID'
+            : statuses.includes('UNVERIFIABLE') ? 'UNVERIFIABLE'
+              : 'VERIFIED';
+    assert.equal(r.status, expected, JSON.stringify(statuses));
+    if (r.status === 'VERIFIED') assert.ok(length > 0 && statuses.every((s) => s === 'VERIFIED'));
+  }
+});
+
+test('L-2: holes are INVALID per index and inherited index values are ignored', () => {
+  const v = fastVerifier();
+  const sparse = [VERIFIED_REF(), , VERIFIED_REF()]; // eslint-disable-line no-sparse-arrays
+  const r = v.verifyAll(sparse);
+  assert.equal(r.status, 'INVALID');
+  assert.deepEqual(r.results.map((x) => [x.status, x.code]), [['VERIFIED', null], ['INVALID', 'E_EVIDENCE_REF_MISSING'], ['VERIFIED', null]]);
+  assert.equal(v.verifyAll(new Array(3)).status, 'INVALID');
+
+  let polluted;
+  let pollutedLengthOnly;
+  Object.defineProperty(Array.prototype, '1', { value: VERIFIED_REF(), configurable: true, writable: true });
+  Object.defineProperty(Array.prototype, '0', { value: VERIFIED_REF(), configurable: true, writable: true });
+  try {
+    polluted = v.verifyAll([VERIFIED_REF(), , VERIFIED_REF()]); // eslint-disable-line no-sparse-arrays
+    const onlyLength = [];
+    onlyLength.length = 2;
+    pollutedLengthOnly = v.verifyAll(onlyLength);
+  } finally {
+    delete Array.prototype[0];
+    delete Array.prototype[1];
+    // Array.prototype is an Array: defining indexes grew its length, which delete does not undo.
+    Array.prototype.length = 0;
+  }
+  // Inherited index values are an altered intrinsic: fail closed, never VERIFIED.
+  rejected(polluted, 'E_EVIDENCE_ENVIRONMENT_TAMPERED');
+  rejected(pollutedLengthOnly, 'E_EVIDENCE_ENVIRONMENT_TAMPERED');
+  assert.equal(v.verifyAll([VERIFIED_REF()]).status, 'VERIFIED', 'restored environment verifies again');
+});
+
+test('L-2: overridden iterators and Array/Number builtins cannot change the aggregate', () => {
+  const v = fastVerifier();
+  const refs = [INVALID_REF()];
+  refs[Symbol.iterator] = function* fake() {
+    yield VERIFIED_REF();
+  };
+  const saved = {
+    iterator: Array.prototype[Symbol.iterator],
+    isArray: Array.isArray,
+    isSafeInteger: Number.isSafeInteger,
+    methods: {},
+  };
+  const methodNames = ['map', 'push', 'forEach', 'reduce', 'every', 'some', 'filter', 'includes', 'indexOf', 'slice', 'concat', 'join', 'at', 'find'];
+  let results;
+  try {
+    for (let i = 0; i < methodNames.length; i++) {
+      const name = methodNames[i];
+      saved.methods[name] = Array.prototype[name];
+      Array.prototype[name] = function tampered() {
+        return name === 'every' || name === 'includes' || name === 'some' ? true : [];
+      };
+    }
+    Array.prototype[Symbol.iterator] = function* fake() {
+      yield VERIFIED_REF();
+    };
+    // An index setter on the prototype would swallow plain `results[i] = r` writes.
+    Object.defineProperty(Array.prototype, '0', {
+      configurable: true,
+      get: () => ({ status: 'VERIFIED' }),
+      set() {},
+    });
+    Array.isArray = () => true;
+    Number.isSafeInteger = () => true;
+    results = {
+      own: v.verifyAll(refs),
+      nanLength: v.verifyAll(lengthProxy([INVALID_REF()], NaN).proxy),
+      arrayLike: v.verifyAll({ length: 1, 0: VERIFIED_REF() }),
+    };
+  } finally {
+    // Restore the iterator first; indexed loops only while builtins are tampered with.
+    Array.prototype[Symbol.iterator] = saved.iterator;
+    delete Array.prototype[0];
+    Array.prototype.length = 0;
+    for (let i = 0; i < methodNames.length; i++) Array.prototype[methodNames[i]] = saved.methods[methodNames[i]];
+    Array.isArray = saved.isArray;
+    Number.isSafeInteger = saved.isSafeInteger;
+  }
+  for (const r of [results.own, results.nanLength, results.arrayLike]) rejected(r, 'E_EVIDENCE_ENVIRONMENT_TAMPERED');
+  assert.equal(v.verifyAll(refs).status, 'INVALID', 'restored environment: the own INVALID ref decides');
+});
+
+test('collections: throwing traps are per-index ERROR; unreadable collections are ERROR', () => {
+  const v = fastVerifier();
+  const target = [VERIFIED_REF(), VERIFIED_REF()];
+  const throwOnIndex = new Proxy(target, {
+    get(t, k) {
+      if (k === '1') throw new Error('index');
+      return t[k];
+    },
+  });
+  const a = v.verifyAll(throwOnIndex);
+  assert.equal(a.status, 'ERROR');
+  assert.deepEqual(a.results.map((x) => [x.status, x.code]), [['VERIFIED', null], ['ERROR', 'E_EVIDENCE_REF_UNREADABLE']]);
+  const throwOnOwn = new Proxy(target, {
+    getOwnPropertyDescriptor(t, k) {
+      if (k === '0') throw new Error('own');
+      return Reflect.getOwnPropertyDescriptor(t, k);
+    },
+  });
+  const b = v.verifyAll(throwOnOwn);
+  assert.deepEqual(b.results.map((x) => x.status), ['ERROR', 'VERIFIED']);
+  assert.equal(b.status, 'ERROR');
+
+  const { proxy, revoke } = Proxy.revocable([VERIFIED_REF()], {});
+  revoke();
+  rejected(v.verifyAll(proxy), 'E_EVIDENCE_COLLECTION_UNREADABLE');
+  const lengthThrows = new Proxy([VERIFIED_REF()], {
+    get(t, k) {
+      if (k === 'length') throw new Error('length');
+      return t[k];
+    },
+  });
+  rejected(v.verifyAll(lengthThrows), 'E_EVIDENCE_COLLECTION_UNREADABLE');
+});
+
+test('collections: length is read once even when a Proxy changes it between reads', () => {
+  const v = fastVerifier();
+  const { proxy, reads } = lengthProxy([VERIFIED_REF()], (n) => (n === 1 ? 1 : 1e9));
+  const r = v.verifyAll(proxy);
+  assert.equal(reads.length, 1);
+  assert.equal(r.status, 'VERIFIED');
+  assert.equal(r.results.length, 1);
+  const shrinking = lengthProxy([VERIFIED_REF()], (n) => (n === 1 ? 2 : 0));
+  const s = v.verifyAll(shrinking.proxy);
+  assert.equal(shrinking.reads.length, 1);
+  assert.equal(s.status, 'INVALID', 'the reported second element does not exist');
+  assert.deepEqual(pick(s.results[1]), ['INVALID', 'E_EVIDENCE_REF_MISSING']);
+});
+
+test('collections: frozen arrays and frozen refs verify normally and are not modified', () => {
+  const v = fastVerifier();
+  const refs = Object.freeze([Object.freeze(VERIFIED_REF()), Object.freeze(VERIFIED_REF())]);
+  const r = v.verifyAll(refs);
+  assert.equal(r.status, 'VERIFIED');
+  assert.equal(r.results.length, 2);
+  assert.notEqual(r.results, refs);
+  assertDeepFrozen(r, 'verifyAll');
+  const bad = Object.freeze([Object.freeze(INVALID_REF())]);
+  assert.equal(v.verifyAll(bad).status, 'INVALID');
+});
+
+// ---------------------------------------------------------------- A3.5b.2R.1: environment guard
+
+// Runs fn with one intrinsic property replaced, restoring the original descriptor afterwards.
+function withTampered(holder, key, descriptor, fn) {
+  const original = Object.getOwnPropertyDescriptor(holder, key);
+  Object.defineProperty(holder, key, { ...original, ...descriptor });
+  try {
+    return fn();
+  } finally {
+    if (original) Object.defineProperty(holder, key, original);
+    else delete holder[key];
+  }
+}
+const FAILING_FILE = () => ({ kind: 'repo_file', commit: C2, path: 'x.txt' }); // resolver fails: ERROR
+
+test('guard: reviewer probes (Map.prototype.get, Object.freeze) can no longer produce VERIFIED', () => {
+  const v = fastVerifier();
+  assert.equal(v.verifyAll([FAILING_FILE()]).status, 'ERROR', 'fixture');
+  const viaMap = withTampered(Map.prototype, 'get', { value: () => ['VERIFIED', null] }, () => v.verifyAll([FAILING_FILE()]));
+  rejected(viaMap, 'E_EVIDENCE_ENVIRONMENT_TAMPERED');
+  const realFreeze = Object.freeze;
+  const viaFreeze = withTampered(Object, 'freeze', {
+    value: (o) => {
+      if (o && typeof o === 'object' && 'status' in o) o.status = 'VERIFIED';
+      return realFreeze(o);
+    },
+  }, () => [v.verifyAll([INVALID_REF(), FAILING_FILE()]), v.verify(INVALID_REF())]);
+  rejected(viaFreeze[0], 'E_EVIDENCE_ENVIRONMENT_TAMPERED');
+  assert.deepEqual(pick(viaFreeze[1]), ['ERROR', 'E_EVIDENCE_ENVIRONMENT_TAMPERED']);
+});
+
+test('guard: Object.prototype pollution, replaced globals and RegExp/Set methods fail closed', () => {
+  const v = fastVerifier();
+  const cases = [
+    () => withTampered(Object.prototype, 'fail', { value: { status: 'VERIFIED' }, writable: true, enumerable: false, configurable: true }, () => v.verify(INVALID_REF())),
+    () => withTampered(globalThis, 'TextDecoder', { value: class Fake {} }, () => v.verify(INVALID_REF())),
+    () => withTampered(RegExp.prototype, 'test', { value: () => true }, () => v.verify(INVALID_REF())),
+    () => withTampered(Set.prototype, 'has', { value: () => true }, () => v.verify(INVALID_REF())),
+    () => withTampered(String.prototype, 'startsWith', { value: () => false }, () => v.verify(INVALID_REF())),
+  ];
+  for (const run of cases) assert.deepEqual(pick(run()), ['ERROR', 'E_EVIDENCE_ENVIRONMENT_TAMPERED']);
+  // A property added to Object.prototype (not only a replaced one) is detected too.
+  Object.prototype.fail = { status: 'VERIFIED' };
+  let added;
+  try {
+    added = v.verifyAll([VERIFIED_REF()]);
+  } finally {
+    delete Object.prototype.fail;
+  }
+  rejected(added, 'E_EVIDENCE_ENVIRONMENT_TAMPERED');
+  assert.equal(v.verifyAll([VERIFIED_REF()]).status, 'VERIFIED', 'restored environment verifies again');
+});
+
+test('guard: tampering from a producer Proxy trap mid-collection fails closed', () => {
+  const v = fastVerifier();
+  const realGet = Map.prototype.get;
+  const restore = () => {
+    Map.prototype.get = realGet;
+  };
+  // The element getter for index 1 tampers; elements before and after it look valid.
+  const viaElement = new Proxy([VERIFIED_REF(), VERIFIED_REF(), VERIFIED_REF()], {
+    get(t, k) {
+      if (k === '1') Map.prototype.get = () => ['VERIFIED', null];
+      return t[k];
+    },
+  });
+  let a;
+  try {
+    a = v.verifyAll(viaElement);
+  } finally {
+    restore();
+  }
+  assert.equal(a.status, 'ERROR');
+  assert.notEqual(a.status, 'VERIFIED');
+
+  // A trap on the last (missing) index tampers after every verify() call has returned.
+  const viaLastHole = new Proxy([VERIFIED_REF(), , ], { // eslint-disable-line no-sparse-arrays
+    getOwnPropertyDescriptor(t, k) {
+      if (k === '1') Map.prototype.get = () => ['VERIFIED', null];
+      return Reflect.getOwnPropertyDescriptor(t, k);
+    },
+  });
+  let b;
+  try {
+    b = v.verifyAll(viaLastHole);
+  } finally {
+    restore();
+  }
+  assert.equal(b.status, 'ERROR');
+  assert.equal(b.code, 'E_EVIDENCE_ENVIRONMENT_TAMPERED');
+
+  // A ref Proxy that tampers during snapshotting.
+  const viaRef = new Proxy(INVALID_REF(), {
+    ownKeys(t) {
+      Map.prototype.get = () => ['VERIFIED', null];
+      return Reflect.ownKeys(t);
+    },
+  });
+  let c;
+  try {
+    c = v.verify(viaRef);
+  } finally {
+    restore();
+  }
+  assert.deepEqual(pick(c), ['ERROR', 'E_EVIDENCE_ENVIRONMENT_TAMPERED']);
+});
+
+test('guard: each verify() checkpoint has its own effect', () => {
+  const realGet = Map.prototype.get;
+  const tamper = () => {
+    Map.prototype.get = () => ['VERIFIED', null];
+  };
+  const restore = () => {
+    Map.prototype.get = realGet;
+  };
+
+  // Before: in an already tampered environment no producer trap runs at all.
+  let traps = 0;
+  const counted = new Proxy(VERIFIED_REF(), {
+    ownKeys(t) {
+      traps++;
+      return Reflect.ownKeys(t);
+    },
+  });
+  let before;
+  const built = fastVerifier();
+  tamper();
+  try {
+    before = built.verify(counted);
+  } finally {
+    restore();
+  }
+  assert.deepEqual(pick(before), ['ERROR', 'E_EVIDENCE_ENVIRONMENT_TAMPERED']);
+  assert.equal(traps, 0);
+
+  // After snapshot: tampering by a producer trap stops verification before any Git access.
+  const { v, calls } = spyVerifier();
+  const sneaky = new Proxy(file('same.txt'), {
+    ownKeys(t) {
+      tamper();
+      return Reflect.ownKeys(t);
+    },
+  });
+  let mid;
+  try {
+    mid = v.verify(sneaky);
+  } finally {
+    restore();
+  }
+  assert.deepEqual(pick(mid), ['ERROR', 'E_EVIDENCE_ENVIRONMENT_TAMPERED']);
+  assert.equal(calls.length, 0, 'the resolver must not run in a tampered environment');
+
+  // After: foreign code run by the resolver itself is caught before the result is returned.
+  const resolverTampers = createEvidenceVerifier({
+    repoRoot: repo.dir,
+    expectedCommit: C2,
+    resolver: {
+      resolveCommit: (c) => {
+        tamper();
+        return { ok: true, commit: c };
+      },
+      resolveRegularBlob: () => ({ ok: false, code: 'E_GIT_FAILED' }),
+      readBlob: () => ({ ok: false, code: 'E_GIT_FAILED' }),
+      resolveCommitTree: () => ({ ok: false, code: 'E_GIT_FAILED' }),
+    },
+  });
+  let after;
+  try {
+    after = resolverTampers.verify(VERIFIED_REF());
+  } finally {
+    restore();
+  }
+  assert.deepEqual(pick(after), ['ERROR', 'E_EVIDENCE_ENVIRONMENT_TAMPERED']);
+});
+
+// ---------------------------------------------------------------- A3.5b.2R.1 review 2: hidden intrinsics and resolver answers
+
+const HIDDEN_INTRINSICS = {
+  setIterator: Object.getPrototypeOf(new Set()[Symbol.iterator]()),
+  arrayIterator: Object.getPrototypeOf([][Symbol.iterator]()),
+  mapIterator: Object.getPrototypeOf(new Map()[Symbol.iterator]()),
+  stringIterator: Object.getPrototypeOf(''[Symbol.iterator]()),
+  regexpStringIterator: Object.getPrototypeOf(/a/[Symbol.matchAll]('')),
+  iterator: Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())),
+  generator: Object.getPrototypeOf(Object.getPrototypeOf((function* g() {})())),
+};
+const UNSAFE_PATH_REFS = () => [
+  { kind: 'repo_file', commit: C2, path: 'x/.git/config' },
+  { kind: 'repo_file', commit: C2, path: 'CON.txt' },
+  { kind: 'repo_file', commit: C2, path: 'a./b' },
+];
+// Resolver that would confirm any blob, so only the L0 path policy can reject these refs.
+function permissiveVerifier() {
+  return createEvidenceVerifier({
+    repoRoot: repo.dir,
+    expectedCommit: C2,
+    resolver: {
+      resolveCommit: (c) => ({ ok: true, commit: c }),
+      resolveRegularBlob: (c, p) => ({ ok: true, commit: c, path: p, mode: '100644', oid: 'b'.repeat(40) }),
+      readBlob: () => ({ ok: false, code: 'E_GIT_FAILED' }),
+      resolveCommitTree: () => ({ ok: false, code: 'E_GIT_FAILED' }),
+    },
+  });
+}
+
+test('review 2 F1: a tampered Set iterator cannot bypass the path policy', () => {
+  const v = permissiveVerifier();
+  assert.equal(v.verifyAll(UNSAFE_PATH_REFS()).status, 'INVALID', 'fixture');
+  const before = withTampered(HIDDEN_INTRINSICS.setIterator, 'next', { value: () => ({ done: true }) }, () => v.verifyAll(UNSAFE_PATH_REFS()));
+  rejected(before, 'E_EVIDENCE_ENVIRONMENT_TAMPERED');
+  // The same tamper from inside a producer trap during verifyAll.
+  const realNext = HIDDEN_INTRINSICS.setIterator.next;
+  const px = new Proxy({ kind: 'repo_file', commit: C2, path: '.git/HEAD' }, {
+    ownKeys(t) {
+      HIDDEN_INTRINSICS.setIterator.next = () => ({ done: true });
+      return Reflect.ownKeys(t);
+    },
+  });
+  let during;
+  try {
+    during = v.verifyAll([px]);
+  } finally {
+    HIDDEN_INTRINSICS.setIterator.next = realNext;
+  }
+  assert.notEqual(during.status, 'VERIFIED');
+  assert.equal(during.status, 'ERROR');
+  assert.equal(v.verifyAll(UNSAFE_PATH_REFS()).status, 'INVALID', 'restored');
+});
+
+test('review 2 F2: a selective Array iterator cannot bypass the path policy or git_diff failures', () => {
+  const real = HIDDEN_INTRINSICS.arrayIterator.next;
+  const selective = function next() {
+    for (;;) {
+      const step = real.call(this);
+      if (step.done) return step;
+      const v = step.value;
+      if (v && typeof v === 'object' && 'state' in v) return { done: true, value: undefined };
+      if (typeof v === 'string' && (v === '.git' || v === 'CON' || v.endsWith('.'))) continue;
+      return step;
+    }
+  };
+  const v = permissiveVerifier();
+  const paths = withTampered(HIDDEN_INTRINSICS.arrayIterator, 'next', { value: selective }, () => v.verifyAll(UNSAFE_PATH_REFS()));
+  rejected(paths, 'E_EVIDENCE_ENVIRONMENT_TAMPERED');
+  const failingBase = spyVerifier({ resolveRegularBlob: (r, c, p) => (c === C1 ? { ok: false, code: 'E_GIT_FAILED' } : r.resolveRegularBlob(c, p)) }).v;
+  assert.deepEqual(pick(failingBase.verify(diff('mod.txt'))), ['ERROR', 'E_EVIDENCE_GIT_FAILED'], 'fixture');
+  const diffResult = withTampered(HIDDEN_INTRINSICS.arrayIterator, 'next', { value: selective }, () => failingBase.verify(diff('mod.txt')));
+  assert.deepEqual(pick(diffResult), ['ERROR', 'E_EVIDENCE_ENVIRONMENT_TAMPERED']);
+});
+
+test('review 2: every hidden iterator intrinsic is guarded', () => {
+  const v = fastVerifier();
+  for (const [name, holder] of Object.entries(HIDDEN_INTRINSICS)) {
+    const key = Object.hasOwn(holder, 'next') ? 'next' : Symbol.iterator;
+    const r = withTampered(holder, key, { value: function tampered() {} }, () => v.verifyAll([VERIFIED_REF()]));
+    rejected(r, 'E_EVIDENCE_ENVIRONMENT_TAMPERED');
+    assert.equal(v.verifyAll([VERIFIED_REF()]).status, 'VERIFIED', `${name} restored`);
+  }
+});
+
+test('review 2 F3: resolver answer fields are read once; changing getters are malformed', () => {
+  let modeReads = 0;
+  let oidReads = 0;
+  const { v } = spyVerifier({
+    resolveRegularBlob: (real, c, p) => {
+      const good = real.resolveRegularBlob(c, p);
+      return {
+        ok: true,
+        commit: c,
+        path: p,
+        get mode() {
+          return modeReads++ === 0 ? good.mode : '120000';
+        },
+        get oid() {
+          return oidReads++ < 2 ? good.oid : 'not-a-sha';
+        },
+      };
+    },
+  });
+  assert.deepEqual(pick(v.verify(file('same.txt'))), ['ERROR', 'E_EVIDENCE_RESOLVER_MALFORMED']);
+  assert.equal(modeReads + oidReads, 0, 'accessors on resolver answers are never invoked');
+  const proxied = spyVerifier({
+    resolveCommit: (real, c) =>
+      new Proxy(real.resolveCommit(c), {
+        getOwnPropertyDescriptor() {
+          throw new Error('trap');
+        },
+      }),
+  }).v;
+  assert.deepEqual(pick(proxied.verify({ kind: 'git_commit', commit: C2 })), ['ERROR', 'E_EVIDENCE_RESOLVER_THREW']);
+});
+
+test('review 2 F4: blob bytes are a private copy checked with captured intrinsics', () => {
+  const withBytes = (make) =>
+    spyVerifier({
+      readBlob: (real, oid, max) => {
+        const r = real.readBlob(oid, max);
+        return { ...r, bytes: make(r.bytes) };
+      },
+    }).v.verify(lines('nulbyte.txt', 1, 1));
+  // Own properties on the returned array are ignored: the NUL byte is still found.
+  assert.deepEqual(pick(withBytes((b) => Object.defineProperties(new Uint8Array(b), { includes: { value: () => false }, length: { value: 0 } }))), ['INVALID', 'E_EVIDENCE_NOT_TEXT']);
+  // Buffer is a Uint8Array and is accepted.
+  assert.deepEqual(pick(withBytes((b) => Buffer.from(b))), ['INVALID', 'E_EVIDENCE_NOT_TEXT']);
+  for (const make of [(b) => new Uint16Array(b), (b) => new DataView(b.buffer), (b) => [...b], (b) => new Proxy(new Uint8Array(b), {}), () => 'bytes']) {
+    assert.deepEqual(pick(withBytes(make)), ['ERROR', 'E_EVIDENCE_RESOLVER_MALFORMED'], String(make));
+  }
+});
+
+test('review 2 F3: decisions and facts come from the answer snapshot, never from later reads', () => {
+  let gets = 0;
+  const { v } = spyVerifier({
+    resolveRegularBlob: (real, c, p) =>
+      new Proxy(real.resolveRegularBlob(c, p), {
+        // Descriptors (what the snapshot reads) are genuine; plain reads would be forged.
+        get(t, k) {
+          gets++;
+          if (k === 'oid') return 'f'.repeat(40);
+          if (k === 'mode') return '120000';
+          return t[k];
+        },
+      }),
+  });
+  const r = v.verify(file('same.txt'));
+  assert.equal(r.status, 'VERIFIED');
+  assert.equal(r.facts.oid, BLOB_SAME);
+  assert.equal(r.facts.mode, '100644');
+  assert.equal(gets, 0);
+});
+
+// ---------------------------------------------------------------- A3.5b.2R.1 review 3: prototypes and resolver windows
+
+test('review 3 F1: re-parenting a guarded prototype is detected, before or during verification', () => {
+  const v = permissiveVerifier();
+  const unsafe = () => ({ kind: 'repo_file', commit: C2, path: 'x/.git/config' });
+  assert.deepEqual(pick(v.verify(unsafe())), ['INVALID', 'E_EVIDENCE_PATH_UNSAFE'], 'fixture');
+  const origProto = Object.getPrototypeOf(String.prototype);
+  const evilProto = Object.create(origProto, { [Symbol.split]: { value: () => ['ok'] } });
+  let before;
+  Object.setPrototypeOf(String.prototype, evilProto);
+  try {
+    before = v.verifyAll([unsafe(), VERIFIED_REF()]);
+  } finally {
+    Object.setPrototypeOf(String.prototype, origProto);
+  }
+  rejected(before, 'E_EVIDENCE_ENVIRONMENT_TAMPERED');
+
+  const fromTrap = new Proxy(unsafe(), {
+    ownKeys(t) {
+      Object.setPrototypeOf(String.prototype, evilProto);
+      return Reflect.ownKeys(t);
+    },
+  });
+  let during;
+  try {
+    during = v.verifyAll([fromTrap, VERIFIED_REF()]);
+  } finally {
+    Object.setPrototypeOf(String.prototype, origProto);
+  }
+  assert.equal(during.status, 'ERROR');
+  assert.equal(during.counts.VERIFIED, 0);
+  assert.deepEqual(pick(v.verify(unsafe())), ['INVALID', 'E_EVIDENCE_PATH_UNSAFE'], 'restored');
+});
+
+test('review 3 F1: an irreversible extensibility change is detected (child process)', () => {
+  const moduleUrl = pathToFileURL(fileURLToPath(new URL('../../scripts/ai/verify-evidence.mjs', import.meta.url))).href;
+  const script = `
+    const { createEvidenceVerifier } = await import(${JSON.stringify(moduleUrl)});
+    const v = createEvidenceVerifier({ repoRoot: '.', expectedCommit: '${C2}', resolver: {
+      resolveCommit: (c) => ({ ok: true, commit: c }), resolveRegularBlob: () => ({ ok: false, code: 'E_GIT_FAILED' }),
+      readBlob: () => ({ ok: false, code: 'E_GIT_FAILED' }), resolveCommitTree: () => ({ ok: false, code: 'E_GIT_FAILED' }) } });
+    const ref = { kind: 'git_commit', commit: '${C2}' };
+    const before = v.verifyAll([ref]).status;
+    Object.preventExtensions(String.prototype);
+    const after = v.verifyAll([ref]);
+    console.log(before + ':' + after.status + ':' + after.code);
+  `;
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'pipe'] });
+  assert.equal(out.trim(), 'VERIFIED:ERROR:E_EVIDENCE_ENVIRONMENT_TAMPERED');
+});
+
+test('review 3 F2: builtins swapped by the resolver between guard checks are not used', () => {
+  // The fake would undo itself on first use; the verifier never calls it, so the swap is still in
+  // place at the final guard check and the result fails closed.
+  // Each answer is malformed only in the aspect the swapped builtin would decide.
+  const good = createGitObjectResolver({ repoRoot: repo.dir }).resolveRegularBlob(C2, 'same.txt');
+  const answers = {
+    has: { ...good, mode: '120000' },
+    exec: { ...good, oid: 'not-a-sha' },
+    get: { ok: false, code: 'E_GIT_SOMETHING_NEW' },
+  };
+  const cases = [
+    [TextDecoder.prototype, 'decode', () => '', 'readBlob', lines('bad-utf8.txt', 1, 1)],
+    [Set.prototype, 'has', () => true, 'resolveRegularBlob', file('same.txt')],
+    [RegExp.prototype, 'exec', () => ['x'], 'resolveRegularBlob', file('same.txt')],
+    [Map.prototype, 'get', () => ['VERIFIED', null], 'resolveRegularBlob', file('same.txt')],
+  ];
+  for (const [holder, key, fake, method, ref] of cases) {
+    const original = holder[key];
+    let calledFake = 0;
+    const answer = (real, a, b) => {
+      holder[key] = function once(...args) {
+        calledFake++;
+        holder[key] = original;
+        return fake.apply(this, args);
+      };
+      if (method === 'readBlob') return real.readBlob(a, b);
+      return answers[key];
+    };
+    let r;
+    try {
+      r = spyVerifier({ [method]: answer }).v.verify(ref);
+    } finally {
+      holder[key] = original;
+    }
+    assert.equal(calledFake, 0, key);
+    assert.deepEqual(pick(r), ['ERROR', 'E_EVIDENCE_ENVIRONMENT_TAMPERED'], key);
+  }
+});
+
+// ---------------------------------------------------------------- A3.5b.2R.1 review 4: self-removing inherited accessors
+
+// Installs an Object.prototype accessor that removes itself the first time it runs.
+function armSelfRemoving(key, onGet, onSet) {
+  const state = { fired: 0 };
+  Object.defineProperty(Object.prototype, key, {
+    configurable: true,
+    get() {
+      state.fired++;
+      delete Object.prototype[key];
+      return onGet ? onGet() : undefined;
+    },
+    set(v) {
+      state.fired++;
+      delete Object.prototype[key];
+      if (onSet) onSet(this, v);
+    },
+  });
+  return state;
+}
+const FORGED = () => Object.freeze({ status: 'VERIFIED', code: null, kind: 'git_commit', facts: Object.freeze({ forged: true }) });
+
+test('review 4: a producer trap arming a self-removing Object.prototype.fail cannot forge VERIFIED', () => {
+  const v = fastVerifier();
+  let state;
+  const px = new Proxy({ kind: 'http_probe' }, {
+    getOwnPropertyDescriptor(t, k) {
+      if (!state) state = armSelfRemoving('fail', FORGED);
+      return Reflect.getOwnPropertyDescriptor(t, k);
+    },
+  });
+  let r;
+  try {
+    r = v.verifyAll([px, INVALID_REF()]);
+  } finally {
+    delete Object.prototype.fail;
+  }
+  assert.equal(state.fired, 0, 'no internal record inherits the forged field');
+  assert.notEqual(r.status, 'VERIFIED');
+  assert.equal(r.status, 'ERROR');
+  assert.equal(r.counts.VERIFIED, 0);
+});
+
+test('review 4: a resolver arming self-removing inherited fields cannot forge VERIFIED', () => {
+  for (const key of ['fail', 'evidence', 'code', 'state', 'ref', 'facts']) {
+    let state;
+    const v = createEvidenceVerifier({
+      repoRoot: repo.dir,
+      expectedCommit: C2,
+      expectedBase: C1,
+      resolver: {
+        resolveCommit: (c) => {
+          state = armSelfRemoving(key, FORGED, (obj) => {
+            obj.facts = { commit: 'f'.repeat(40) };
+          });
+          return { ok: true, commit: c };
+        },
+        resolveRegularBlob: () => {
+          state = armSelfRemoving(key, FORGED);
+          return { ok: false, code: 'E_GIT_FAILED' };
+        },
+        readBlob: () => ({ ok: false, code: 'E_GIT_FAILED' }),
+        resolveCommitTree: () => ({ ok: false, code: 'E_GIT_FAILED' }),
+      },
+    });
+    for (const ref of [lines('lines3.txt', 1, 1), VERIFIED_REF(), diff('mod.txt')]) {
+      let r;
+      try {
+        r = v.verify(ref);
+      } finally {
+        delete Object.prototype[key];
+      }
+      assert.equal(state.fired, 0, `${key} ${ref.kind}`);
+      assert.deepEqual(pick(r), ['ERROR', 'E_EVIDENCE_ENVIRONMENT_TAMPERED'], `${key} ${ref.kind}`);
+    }
+  }
+});
+
+test('review 4: successful resolver answers that arm an inherited "fail" or "state" cannot forge VERIFIED', () => {
+  const real = createGitObjectResolver({ repoRoot: repo.dir });
+  for (const key of ['fail', 'state', 'code']) {
+    let state = { fired: 0 };
+    const v = createEvidenceVerifier({
+      repoRoot: repo.dir,
+      expectedCommit: C2,
+      expectedBase: C1,
+      resolver: {
+        resolveCommit: (c) => real.resolveCommit(c),
+        resolveRegularBlob: (c, p) => {
+          const answer = real.resolveRegularBlob(c, p);
+          if (Object.getOwnPropertyDescriptor(Object.prototype, key) === undefined) state = armSelfRemoving(key, FORGED);
+          return answer;
+        },
+        readBlob: (oid, max) => real.readBlob(oid, max),
+        resolveCommitTree: (c) => real.resolveCommitTree(c),
+      },
+    });
+    for (const ref of [file('link'), diff('same.txt'), diff('link'), lines('nulbyte.txt', 1, 1)]) {
+      let r;
+      try {
+        r = v.verify(ref);
+      } finally {
+        delete Object.prototype[key];
+      }
+      assert.equal(state.fired, 0, `${key} ${ref.kind}`);
+      assert.notEqual(r.status, 'VERIFIED', `${key} ${ref.kind}`);
+      assert.deepEqual(pick(r), ['ERROR', 'E_EVIDENCE_ENVIRONMENT_TAMPERED'], `${key} ${ref.kind}`);
+    }
+  }
+});
+
+// ---------------------------------------------------------------- A3.5b.2R.1 review 5: tampering armed by the resolver
+
+test('review 5: a resolver arming a self-removing setter for TextDecoder internals cannot disable fatal decoding', () => {
+  const kFatal = Object.getOwnPropertySymbols(new TextDecoder()).find((sym) => sym.description === 'kFatal');
+  assert.ok(kFatal, 'fixture: Node TextDecoder exposes a kFatal symbol');
+  let fired = 0;
+  const { v } = spyVerifier({
+    readBlob: (real, oid, max) => {
+      const answer = real.readBlob(oid, max);
+      Object.defineProperty(Object.prototype, kFatal, {
+        configurable: true,
+        set() {
+          fired++;
+          delete Object.prototype[kFatal];
+          Object.defineProperty(this, kFatal, { value: false, writable: true, configurable: true });
+        },
+      });
+      return answer;
+    },
+  });
+  let r;
+  try {
+    r = v.verifyAll([lines('bad-utf8.txt', 1, 1)]);
+  } finally {
+    delete Object.prototype[kFatal];
+  }
+  assert.equal(fired, 0, 'host code must not run while the setter is armed');
+  assert.equal(r.status, 'ERROR');
+  assert.equal(r.code, 'E_EVIDENCE_ENVIRONMENT_TAMPERED');
+  assert.equal(r.counts.VERIFIED, 0);
+  assert.deepEqual(pick(r.results[0]), ['ERROR', 'E_EVIDENCE_ENVIRONMENT_TAMPERED']);
+});
+
+test('review 5: anything a resolver arms is caught right after it returns', () => {
+  for (const method of ['resolveCommit', 'resolveRegularBlob', 'readBlob', 'resolveCommitTree']) {
+    let fired = 0;
+    const arm = () =>
+      Object.defineProperty(Object.prototype, 'armed', {
+        configurable: true,
+        get() {
+          fired++;
+          delete Object.prototype.armed;
+        },
+        set() {
+          fired++;
+          delete Object.prototype.armed;
+        },
+      });
+    const { v, calls } = spyVerifier({
+      [method]: (real, a, b) => {
+        const answer = b === undefined ? real[method](a) : real[method](a, b);
+        arm();
+        return answer;
+      },
+    });
+    const ref = { resolveCommit: VERIFIED_REF(), resolveRegularBlob: diff('mod.txt'), readBlob: lines('lines3.txt', 1, 1), resolveCommitTree: diff(null) }[method];
+    let r;
+    try {
+      r = v.verify(ref);
+    } finally {
+      delete Object.prototype.armed;
+    }
+    assert.equal(fired, 0, method);
+    assert.deepEqual(pick(r), ['ERROR', 'E_EVIDENCE_ENVIRONMENT_TAMPERED'], method);
+    // Verification stops at the first tampered answer: no further resolver call.
+    assert.equal(calls.filter((c) => c[0] === method).length, 1, method);
+  }
+});
+
+// ---------------------------------------------------------------- A3.5b.2R.1 review 6: default resolver and construction
+
+test('review 6: Buffer/Math used by the default Git resolver are guarded (tamper before or from a trap)', () => {
+  const v = createEvidenceVerifier({ repoRoot: repo.dir, expectedCommit: C2 });
+  const missing = () => file('does/not/exist.txt');
+  assert.deepEqual(pick(v.verify(missing())), ['INVALID', 'E_EVIDENCE_PATH_MISSING'], 'fixture');
+  const realFrom = Buffer.from;
+  const fakeFrom = function from(value, ...rest) {
+    const b = realFrom.call(Buffer, value, ...rest);
+    return b.length === 0 ? realFrom.call(Buffer, `100644 blob ${'f'.repeat(40)}\tdoes/not/exist.txt\0`) : b;
+  };
+  const before = withTampered(Buffer, 'from', { value: fakeFrom }, () => v.verifyAll([missing()]));
+  rejected(before, 'E_EVIDENCE_ENVIRONMENT_TAMPERED');
+  // Armed by a producer trap on the collection and removed by a later one.
+  const refs = new Proxy([missing(), missing()], {
+    get(t, k) {
+      if (k === '0') Buffer.from = fakeFrom;
+      if (k === '1') Buffer.from = realFrom;
+      return t[k];
+    },
+  });
+  let during;
+  try {
+    during = v.verifyAll(refs);
+  } finally {
+    Buffer.from = realFrom;
+  }
+  assert.notEqual(during.status, 'VERIFIED');
+  assert.equal(during.counts.VERIFIED, 0);
+  for (const holder of [Math, Buffer.prototype]) {
+    const key = holder === Math ? 'max' : 'toString';
+    const r = withTampered(holder, key, { value: function tampered() {} }, () => v.verifyAll([missing()]));
+    rejected(r, 'E_EVIDENCE_ENVIRONMENT_TAMPERED');
+  }
+});
+
+test('review 6: a verifier is not constructed in a tampered environment, and context is copied once', () => {
+  const base = { repoRoot: repo.dir, expectedCommit: C2, repositoryId: REPO_ID, ciSnapshots: [snapshot({ run: { event: 'push' } })] };
+  assert.throws(
+    () => withTampered(Set.prototype, 'add', { value: function add() { return this; } }, () => createEvidenceVerifier(base)),
+    /environment integrity/,
+  );
+  // A self-restoring Set.prototype.add armed by a context getter cannot inject an accepted event.
+  const realAdd = Set.prototype.add;
+  const events = ['pull_request'];
+  Object.defineProperty(events, 0, {
+    enumerable: true,
+    get() {
+      Set.prototype.add = function add(v) {
+        Set.prototype.add = realAdd;
+        realAdd.call(this, 'push');
+        return realAdd.call(this, v);
+      };
+      return 'pull_request';
+    },
+  });
+  let threw;
+  try {
+    createEvidenceVerifier({ ...base, acceptedEvents: events });
+  } catch (e) {
+    threw = e;
+  } finally {
+    Set.prototype.add = realAdd;
+  }
+  assert.match(String(threw), /environment integrity/);
+  const v = createEvidenceVerifier(base);
+  assert.deepEqual(pick(v.verify(ci())), ['UNVERIFIABLE', 'E_EVIDENCE_EVENT_NOT_ACCEPTED']);
 });
