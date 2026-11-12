@@ -14,6 +14,7 @@ beforeEach(async () => {
   await env.DB.exec('DELETE FROM feedback_responses');
   await env.DB.exec('DELETE FROM message_log');
   await env.DB.exec('DELETE FROM message_templates');
+  await env.DB.exec('DELETE FROM notification_settings');
 
   await env.DB.prepare(`INSERT INTO staff_accounts (id, username, password_hash, role, created_at) VALUES (2, 'le_tan_a', 'x', 'reception', '2026-08-01T00:00:00Z')`).run();
   receptionToken = await createSession(env.DB, 2);
@@ -77,5 +78,47 @@ describe('POST /api/customers/:feedbackId/send', () => {
 
     const log = await env.DB.prepare(`SELECT status FROM message_log WHERE feedback_id = 'fb-1'`).first();
     expect(log.status).toBe('failed');
+  });
+});
+
+describe('POST /api/customers/:feedbackId/send — Telegram alert when the email fails', () => {
+  const TELEGRAM_ALERT_URL = 'https://api.telegram.org/bottest-token/sendMessage';
+
+  beforeEach(async () => {
+    await env.DB.prepare(`INSERT INTO notification_settings (booking_notify_chat_id, updated_at) VALUES ('555', '2026-11-01T00:00:00Z')`).run();
+  });
+
+  function alertBodies() {
+    return fetch.mock.calls.filter(([url]) => url === TELEGRAM_ALERT_URL).map(([, options]) => JSON.parse(options.body));
+  }
+
+  it('alerts the staff notify chat naming the staff member who sent it', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url) => (url === TELEGRAM_ALERT_URL ? new Response('{}', { status: 200 }) : new Response('error', { status: 500 }))));
+    const response = await sendMessage({ request: authedRequest('https://x', { templateId: emailTemplateId }), env, params: { id: 'fb-1' } });
+    expect((await response.json()).ok).toBe(false);
+
+    const alerts = alertBodies();
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].chat_id).toBe('555');
+    expect(alerts[0].text).toContain('Loại: Nhân viên gửi thủ công (le\\_tan\\_a)');
+    expect(alerts[0].text).toContain('Khách: Nguyễn Văn A');
+    expect(alerts[0].text).toContain('Email: a@example.com');
+    expect(alerts[0].text).toContain('Mã góp ý: fb-1');
+    expect(alerts[0].text).toContain('Lý do: Brevo trả lỗi HTTP 500');
+  });
+
+  it('sends no alert when the email goes out', async () => {
+    const response = await sendMessage({ request: authedRequest('https://x', { templateId: emailTemplateId }), env, params: { id: 'fb-1' } });
+    expect((await response.json()).ok).toBe(true);
+    expect(alertBodies()).toHaveLength(0);
+  });
+
+  it('does not treat a failed Telegram template send as an email failure', async () => {
+    await env.DB.prepare(`UPDATE feedback_responses SET telegram_chat_id = '777' WHERE id = 'fb-1'`).run();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('error', { status: 500 })));
+    const response = await sendMessage({ request: authedRequest('https://x', { templateId: telegramTemplateId }), env, params: { id: 'fb-1' } });
+    expect((await response.json()).ok).toBe(false);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(fetch.mock.calls[0][1].body).chat_id).toBe('777');
   });
 });

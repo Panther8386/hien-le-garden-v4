@@ -4,24 +4,27 @@ import { onRequestPost as submitFeedback } from '../functions/api/feedback.js';
 
 const SITEVERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
 const BREVO_URL = 'https://api.brevo.com/v3/smtp/email';
+const TELEGRAM_URL = 'https://api.telegram.org/bottest-token/sendMessage';
 const TEST_SECRET = 'test-secret';
 const TEST_TOKEN = 'dummy-turnstile-token';
 const DEDUPE_ERROR =
   'Bạn đã nhận ưu đãi cho lần góp ý này. Ưu đãi hiện tại vẫn còn hiệu lực. Nếu chưa nhận được mã, vui lòng liên hệ lễ tân.';
 const TURNSTILE_ERROR = 'Xác minh chống spam không thành công. Vui lòng thử lại.';
 
-const env = { ...baseEnv, TURNSTILE_SECRET_KEY: TEST_SECRET, TURNSTILE_ALLOWED_HOSTNAMES: 'staging.example.test', BREVO_API_KEY: 'test-key' };
+const env = { ...baseEnv, TURNSTILE_SECRET_KEY: TEST_SECRET, TURNSTILE_ALLOWED_HOSTNAMES: 'staging.example.test', BREVO_API_KEY: 'test-key', TELEGRAM_BOT_TOKEN: 'test-token' };
 
 // Routes stubbed fetch calls by URL. `siteverify` / `brevo` return the Response
 // (or throw) for their host; any other URL is a test bug.
 function stubFetch({
   siteverify = () => Response.json({ success: true, hostname: 'staging.example.test' }),
   brevo = () => new Response('{}', { status: 201 }),
+  telegram = () => new Response('{}', { status: 200 }),
 } = {}) {
   const fn = vi.fn(async (input) => {
     const url = typeof input === 'string' ? input : input.url;
     if (url === SITEVERIFY_URL) return siteverify();
     if (url === BREVO_URL) return brevo();
+    if (url === TELEGRAM_URL) return telegram();
     throw new Error(`unexpected fetch ${url}`);
   });
   vi.stubGlobal('fetch', fn);
@@ -37,6 +40,7 @@ beforeEach(async () => {
   await env.DB.exec('DELETE FROM feedback_responses');
   await env.DB.exec('DELETE FROM promo_policy');
   await env.DB.exec('DELETE FROM gift_inventory');
+  await env.DB.exec('DELETE FROM notification_settings');
   stubFetch();
 });
 
@@ -505,5 +509,60 @@ describe('POST /api/feedback — Brevo failure', () => {
     expect(callsTo(fetchMock, BREVO_URL)).toHaveLength(0);
     expect(callsTo(fetchMock, SITEVERIFY_URL)).toHaveLength(1);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('POST /api/feedback — Telegram alert when the voucher email fails', () => {
+  beforeEach(async () => {
+    await env.DB.prepare(`INSERT INTO notification_settings (booking_notify_chat_id, updated_at) VALUES ('555', '2026-11-01T00:00:00Z')`).run();
+  });
+
+  it('alerts the staff notify chat with the guest, feedback id and Brevo status', async () => {
+    const fetchMock = stubFetch({ brevo: () => new Response('down', { status: 500 }) });
+    const response = await submitFeedback({ request: post(validBody()), env });
+    expect(response.status).toBe(201);
+    const body = await response.json();
+
+    const alerts = callsTo(fetchMock, TELEGRAM_URL).map(([, options]) => JSON.parse(options.body));
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].chat_id).toBe('555');
+    expect(alerts[0].text).toContain('Gửi email thất bại');
+    expect(alerts[0].text).toContain('Loại: Voucher tự động sau góp ý');
+    expect(alerts[0].text).toContain('Khách: Nguyễn Văn A');
+    expect(alerts[0].text).toContain('Email: khach@example.com');
+    expect(alerts[0].text).toContain(`Mã góp ý: ${body.feedbackId}`);
+    expect(alerts[0].text).toContain('Lý do: Brevo trả lỗi HTTP 500');
+  });
+
+  it('alerts when BREVO_API_KEY is missing', async () => {
+    const { BREVO_API_KEY, ...envWithoutBrevo } = env;
+    const fetchMock = stubFetch();
+    const response = await submitFeedback({ request: post(validBody()), env: envWithoutBrevo });
+    expect(response.status).toBe(201);
+    const alerts = callsTo(fetchMock, TELEGRAM_URL).map(([, options]) => JSON.parse(options.body));
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].text).toContain('Lý do: Chưa cấu hình BREVO\\_API\\_KEY');
+  });
+
+  it('sends no alert when the email goes out', async () => {
+    const fetchMock = stubFetch();
+    const response = await submitFeedback({ request: post(validBody()), env });
+    expect(response.status).toBe(201);
+    expect(callsTo(fetchMock, BREVO_URL)).toHaveLength(1);
+    expect(callsTo(fetchMock, TELEGRAM_URL)).toHaveLength(0);
+  });
+
+  it('still returns 201 with the voucher and logs the failure when the alert itself fails', async () => {
+    const fetchMock = stubFetch({
+      brevo: () => new Response('down', { status: 500 }),
+      telegram: () => { throw new Error('telegram down'); },
+    });
+    const response = await submitFeedback({ request: post(validBody()), env });
+    expect(response.status).toBe(201);
+    const body = await response.json();
+    expect(body.promoCode).toMatch(/^HLG-/);
+    expect(callsTo(fetchMock, TELEGRAM_URL)).toHaveLength(1);
+    const logRow = await env.DB.prepare('SELECT status FROM message_log WHERE feedback_id = ?').bind(body.feedbackId).first();
+    expect(logRow.status).toBe('failed');
   });
 });

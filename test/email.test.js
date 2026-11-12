@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { sendPromoEmail } from '../lib/email.js';
+import { sendPromoEmail, sendPromoEmailWithReason } from '../lib/email.js';
 
 describe('sendPromoEmail', () => {
   beforeEach(() => {
@@ -51,4 +51,34 @@ describe('sendPromoEmail', () => {
       expect(fetchMock).not.toHaveBeenCalled();
     }
   );
+});
+
+describe('sendPromoEmailWithReason', () => {
+  const args = { to: 'x@example.com', toName: 'X', subject: 's', html: 'h' };
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('returns ok:true when Brevo accepts the email', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{}', { status: 201 })));
+    expect(await sendPromoEmailWithReason({ BREVO_API_KEY: 'k' }, args)).toEqual({ ok: true });
+  });
+
+  it('reports not_configured without calling Brevo when the key is missing', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    expect(await sendPromoEmailWithReason({}, args)).toEqual({ ok: false, reason: 'not_configured' });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('reports http_error with the status when Brevo rejects the request', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('quota', { status: 402 })));
+    expect(await sendPromoEmailWithReason({ BREVO_API_KEY: 'k' }, args)).toEqual({ ok: false, reason: 'http_error', status: 402 });
+  });
+
+  it('reports network_error when fetch rejects', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network down')));
+    expect(await sendPromoEmailWithReason({ BREVO_API_KEY: 'k' }, args)).toEqual({ ok: false, reason: 'network_error' });
+  });
 });

@@ -1,6 +1,7 @@
 import { generatePromoCode, computeExpiry } from '../../lib/promoCode.js';
 import { resolveActivePolicy } from '../../lib/policy.js';
-import { sendPromoEmail } from '../../lib/email.js';
+import { sendPromoEmailWithReason } from '../../lib/email.js';
+import { alertEmailFailure } from '../../lib/emailFailureAlert.js';
 import { corsHeaders, handleCorsPreflight } from '../../lib/cors.js';
 import { renderTemplate } from '../../lib/templates.js';
 import { verifyTurnstile } from '../../lib/turnstile.js';
@@ -191,12 +192,15 @@ export async function onRequestPost({ request, env }) {
         expiresAt,
         giftOffered,
       });
-      const sent = await sendPromoEmail(env, { to: email, toName: guestName, subject: rendered.subject, html: rendered.body });
+      const result = await sendPromoEmailWithReason(env, { to: email, toName: guestName, subject: rendered.subject, html: rendered.body });
       await env.DB.prepare(
         `INSERT INTO message_log (feedback_id, template_id, channel, sent_by, status, sent_at) VALUES (?, ?, 'email', 'system', ?, ?)`
       )
-        .bind(feedbackId, template.id, sent ? 'success' : 'failed', new Date().toISOString())
+        .bind(feedbackId, template.id, result.ok ? 'success' : 'failed', new Date().toISOString())
         .run();
+      if (!result.ok) {
+        await alertEmailFailure(env, { source: 'feedback', feedbackId, guestName, email, failure: result });
+      }
     }
   }
 
