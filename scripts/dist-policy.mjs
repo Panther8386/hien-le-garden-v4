@@ -51,6 +51,8 @@ export const PRIVATE_ENTRIES = new Set([
   'package.json',
   'package-lock.json',
   'vitest.config.js',
+  'playwright.config.js',
+  'e2e',
   '.gitignore',
   '.gitattributes',
   '.assetsignore',
