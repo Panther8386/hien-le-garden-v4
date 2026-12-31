@@ -12,3 +12,7 @@ dist/
 
 # Internal roadmap tool: kept private (VDX-Vault), never in the public repo
 docs/roadmap/
+
+# Playwright e2e output
+test-results/
+playwright-report/
