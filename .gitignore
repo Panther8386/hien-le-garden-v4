@@ -12,3 +12,6 @@ dist/
 
 # Internal roadmap tool: kept private (VDX-Vault), never in the public repo
 docs/roadmap/
+
+# macOS Finder metadata
+.DS_Store
