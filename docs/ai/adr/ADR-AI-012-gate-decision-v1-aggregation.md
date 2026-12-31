@@ -136,9 +136,11 @@ repository design decisions only through the acceptance of this ADR.
 | SB-3 — controlled deferrals with deadlines | CONDITIONAL | Controlled deferrals |
 | SB-4 — targeted clarifications (test wording, C5 obligations, authorization boundary) | APPROVED_IN_CONVERSATION | Test strategy; Open conditions; Consequences |
 | SB-5 — handling of deferred findings F6, F8, F9 | CONDITIONAL | Deferred findings F6, F8, F9 |
-| Trace contract details, CI snapshot v2, numeric limits | PROPOSED | as referenced |
+| D-08 — slice order S1 → S2 → C5 design closure → S3 → S4 → S5 | APPROVED_IN_CONVERSATION (2026-10-14), design only; no slice authorized | D-08 and C2 design decisions |
+| C2-01 … C2-11 — Git changed-path design decisions, initial limit P ≤ 500 | APPROVED_IN_CONVERSATION (2026-10-14), design only; implementation and verification OPEN | D-08 and C2 design decisions |
+| Trace contract details, CI snapshot v2, numeric limits other than the initial P ≤ 500 | PROPOSED | as referenced |
 | Candidate cap K, count-plus-first compaction, G8/G9, any numeric bound for layer 2 | NOT APPROVED | — |
-| D-05, D-06, D-08, D-09, OD-B2, OD-B7, OD-B8, F6/F8/F9 | OPEN | Remaining owner decisions |
+| D-05, D-06, D-09, OD-B2, OD-B7, OD-B8, F6/F8/F9 | OPEN | Remaining owner decisions |
 | Enforcement, merge to `main`, production | BLOCKED | Security and rollout |
 
 ## Scope
@@ -477,7 +479,7 @@ never yields a decision treated as complete.
   | Kind | Concerns | Status |
   |---|---|---|
   | A. Representation limits | Whether a `detail` string fits the V1 schema (300 characters) | Fixed by the schema; the grammar argument above |
-  | B. Occurrence-processing limits | How many occurrences or violations an evaluation may produce (P, J, c, N) | **None approved** (C4) |
+  | B. Occurrence-processing limits | How many occurrences or violations an evaluation may produce (P, J, c, N) | Initial design limit P ≤ 500 only (C2-11); **none other approved** (C4) |
   | C. Trace, ledger byte and memory limits | Size of the trace and ledger and evaluation memory | **None approved** (C4, C5) |
 
   A limit of kind A never implies a limit of kind B or C. `COUNT` and identifiers are never
@@ -515,6 +517,10 @@ The bound holds only under these **required design invariants** (not implemented
 - The layer-1 bound is conditional and not verified by implementation. The counting argument and
   the invariants require review and tests (C4). The layer-1 bound says nothing about the size of
   layer 2.
+- With the initial design limit P ≤ 500 (C2-11), the conditional bound gives N ≤ 2,989 + 3 × 500
+  = **4,489**. This is an arithmetic consequence of the conditional formula only; it is not
+  verified by implementation, and it does not establish that memory, runtime or trace size are
+  safe (C4, G1–G7).
 
 ### Layer 2 — diagnostic ledger
 
@@ -585,12 +591,15 @@ enforced.
 
 ### Bounds (P3-d, CONDITIONAL)
 
-- **No numeric limit is approved** for changed paths (P), CI jobs (J), approval comments (c),
-  ledger entries, trace bytes or memory. The earlier candidates (P ≤ 5,000, N ≤ 20,000, trace ≤
-  10 MiB) remain unapproved, and a layer-2 bound of the form `3,457 + 7P` is **not** approved.
-- A finite unconditional bound cannot be stated today: P has no accepted limit (S1), the v1 CI
-  snapshot does not limit its `jobs` array, and the 10,000-comment snapshot limit is an
-  implementation fact, not accepted policy.
+- **Changed paths:** an initial design limit **P ≤ 500** changed-path entries (a rename counts as
+  two entries) was approved in conversation (C2-11, design only). It is not proven optimal and is
+  subject to validation in S1 and C4.
+- **No other numeric limit is approved** for CI jobs (J), approval comments (c), ledger entries,
+  trace bytes or memory. The earlier candidates (P ≤ 5,000, N ≤ 20,000, trace ≤ 10 MiB) remain
+  unapproved, and a layer-2 bound of the form `3,457 + 7P` is **not** approved.
+- A finite unconditional bound cannot be stated today: the P limit is a design decision that S1
+  has not yet implemented or verified, the v1 CI snapshot does not limit its `jobs` array, and the
+  10,000-comment snapshot limit is an implementation fact, not accepted policy.
 - An illustrative, **unverified** candidate from review is
   `V ≤ 5a + 3,180 + J + s + c + (321 + |R|)·P` (a input artifacts, s approval slots, |R| protected
   registry entries). It must be re-derived from the schemas and the actual rule cardinalities
@@ -688,14 +697,14 @@ A3.6a.1); the summaries below are faithful to those reports.
 
 ## Remaining owner decisions
 
-All items except D-01 are **OPEN**.
+All items except D-01 and D-08 are **OPEN**.
 
 | ID | Question | Needed before |
 |---|---|---|
 | D-01 | Accept, amend or reject this ADR — **ACCEPTED** 2026-10-14 (S0-B.1), design authority only | — |
 | D-05 / OD-B1 | Check registry and CI snapshot identity | S2 |
 | D-06 | Evidence kinds that can support a requirement marked `met` (today `test`, `http_probe` and `schema_validation` can never be VERIFIED) | S2 |
-| D-08 | Slice names and order; whether S1 may proceed independently of S0-B | S1 |
+| D-08 | Slice names and order — **APPROVED_IN_CONVERSATION** 2026-10-14, design only (see D-08 and C2 design decisions); S1 implementation still needs separate authorization | S1 |
 | D-09 | Separate CI maintenance slice (R2 isolated step exit 1, Node 20 action deprecation, `ubuntu-latest` migration), outside A3.6 | — |
 | OD-B2 | Required reports for policy v1 | S2 |
 | OD-B7 | Shadow constraints | S4/S5 |
@@ -730,7 +739,7 @@ is preserved.
 
 | Deadline | Deferred items |
 |---|---|
-| Before S1 | D-08 slice sequencing and separate implementation authorization; C2 Git changed-path semantics and an accepted limit for P |
+| Before S1 | Separate S1 implementation authorization (D-08 sequencing and C2 design decisions, including the initial limit P ≤ 500, were approved in conversation on 2026-10-14, design only) |
 | Before S2 | D-05 / OD-B1 trusted check registry and CI identity; D-06 eligible evidence kinds; OD-B2 required reports; the applicable F6 protection |
 | Before S3 | OD-B4 proposed spec identity conditions; OD-B5 proposed slot model; duplicate rules without contract authority (S0A6.1-D3); exact KIND registry and character set (S0A6.1-D2); C5 trace and manifest design; canonical SUBJECT/ID preimage and ordering; GateDecision `spec_id` provenance; `approvals[]` representation rules; required schema, grammar and boundary tests; applicable C4 bounds and resource limits |
 | Before S4/S5 | OD-B7 shadow constraints and workflow authorization |
@@ -742,7 +751,7 @@ is preserved.
 | ID | Condition | Resolved by |
 |---|---|---|
 | C1 | Trusted approval snapshot adapter: retrieval, pagination, freshness, comment identity and metadata, edit and deletion semantics, timestamp normalization, comment-body size limits, an accepted comment-count limit (c), and mitigation of comment flooding | A3.7 |
-| C2 | Git L1 changed-path primitive and classification (no renames; mode, symlink and gitlink entries; L0 on every path; an accepted limit for P), the required-slot inventory, and trusted head and base blob resolution for S-H slot binding and spec identity | S1 |
+| C2 | Git L1 changed-path primitive and classification (no renames; mode, symlink and gitlink entries; L0 on every path; limit for P), the required-slot inventory, and trusted head and base blob resolution for S-H slot binding and spec identity. Design decisions C2-01 … C2-11 are recorded below (APPROVED_IN_CONVERSATION, design only); implementation and verification remain **OPEN** | S1 |
 | C3 | CI completeness: trusted CI snapshot v2 (proposed) with an accepted job-count limit (J), and mandatory tests for every OD-B3 mapping, including incomplete-inventory, `cancelled`, `skipped` and `neutral` cases | S2/S3 tests; snapshot v2 in A3.7 |
 | C4 | Re-derivation of symbolic bounds for layer 1 and layer 2 from schemas and actual rule cardinalities, tests for G1–G7, measured UTF-8 canonical byte size, memory limits, and any numeric limits (none approved; the `COUNT` safe-integer representation of S0A6.1-D1 implies none) | S1/S3 |
 | C5 | Schema-tested `detail` grammar, including `COUNT` boundary tests (S0A6.1-D1) and the approved KIND registry (S0A6.1-D2); trace and manifest contract (layer 1, layer 2, digests, binding); trusted publication and verification; retention; consumer checks I4–I7; and the SB-4 design obligations listed below | Separate design slice before S3; trusted publisher in A3.7 |
@@ -766,16 +775,48 @@ resolved in the C5 design slice before S3, not finalized policies:
 Merge to `main` and production remain BLOCKED by these conditions and by existing policy
 (CLAUDE.md §B, §E).
 
+## D-08 and C2 design decisions
+
+Both items below were approved by the owner in conversation on 2026-10-14 as **design only**.
+They authorize no implementation, no Git operation and no change to the technical dependencies of
+the slices.
+
+**D-08 — slice sequencing (APPROVED_IN_CONVERSATION, design only).** The priority order is
+S1 → S2 → C5 design closure → S3 → S4 → S5. C5 may be studied in parallel with S1 and S2, but its
+design must be complete before S3. Each slice still requires separate owner authorization.
+
+**C2 — Git changed-path design decisions (APPROVED_IN_CONVERSATION, design only).** Implementation
+and verification of C2 remain OPEN (S1).
+
+| ID | Decision |
+|---|---|
+| C2-01 | Inputs are trusted full base and head commit SHAs; only the Git object database is read. |
+| C2-02 | No rename detection: a rename is one deletion plus one addition. |
+| C2-03 | Each entry is classified as added, deleted, modified or mode_changed; a mode change and a content change may occur together. |
+| C2-04 | Symlink and gitlink entries are recorded for classification and are never treated as regular blobs. |
+| C2-05 | L0 path safety applies to every changed path; a violation fails closed. |
+| C2-06 | Base and head object ids and modes are kept separately; an absent side is represented explicitly. |
+| C2-07 | S-H slot binding uses only trusted head regular blobs; base blobs serve diagnostics only. |
+| C2-08 | Output size, timeout and number of entries are bounded. |
+| C2-09 | Malformed output, missing objects, overflow, duplicate paths and unexpected modes fail closed. |
+| C2-10 | Ordering is deterministic and bytewise, independent of operating system and locale. |
+| C2-11 | At most **P ≤ 500** changed-path entries; a rename counts as two entries. |
+
+P = 500 is an initial design limit, not proven optimal, and subject to validation. The conditional
+layer-1 bound N ≤ 2,989 + 3P then gives N ≤ 4,489 (see Layer 1). Neither the formula nor that
+figure is verified by implementation, and memory, runtime and trace size are not established as
+safe; C4 and G1–G7 still require verification.
+
 ## Implementation slices
 
-Slice naming and order are PROPOSED until owner approval (D-08). Each slice requires separate owner
-authorization; this ADR authorizes none.
+Slice order follows D-08 (APPROVED_IN_CONVERSATION, design only): S1 → S2 → C5 design closure → S3 →
+S4 → S5. Each slice requires separate owner authorization; this ADR authorizes none.
 
 | Slice | Content | Expected files (if determinable) | Depends on |
 |---|---|---|---|
 | S0-A | Draft this ADR | This file; ADR index; contracts README link | — |
 | S0-B | Owner review and acceptance — local documentation acceptance done (S0-B.1); Git operations (S0-B.2) not authorized | This file; ADR-AI-011 status line; ADR index | S0-A |
-| S1 | Git L1 `listChangedPaths(base, head)` with a bounded P | `scripts/ai/git-object.mjs`, `test/ai/git-object.node-test.mjs` | None (may be independent of S0-B; not authorized here) |
+| S1 | Git L1 `listChangedPaths(base, head)` per C2-01 … C2-11 (initial limit P ≤ 500) | `scripts/ai/git-object.mjs`, `test/ai/git-object.node-test.mjs` | None (may be independent of S0-B; not authorized here) |
 | S2 | Gate policy v1 (registry, required reports, reason → level, limits) | New `scripts/ai/gate-policy.mjs` and tests | S0-B |
 | S3 | Aggregator and occurrence trace | New `scripts/ai/gate-decision.mjs` and tests | S0-B, S1, S2, C5 design |
 | S4 | CI integration of new suites | `.github/workflows/test.yml` (GOVERNANCE) | S1–S3 |
@@ -937,10 +978,14 @@ Remaining OPEN or deferred (not decided by this acceptance):
 - [ ] Exact KIND registry entries and character set — unresolved until S3.
 - [ ] New duplicate rules for ImplementationReport requirement rows and `finding_id` within a
       report — OPEN until a separate owner decision before S3.
-- [ ] Numeric limits — no cap for P, J, c, trace bytes, ledger entries or memory is approved;
+- [ ] Numeric limits — only the initial design limit P ≤ 500 is approved (C2-11, design only,
+      subject to validation); no cap for J, c, trace bytes, ledger entries or memory is approved;
       re-derivation under C4.
+- [ ] C2-01 … C2-11 — design decisions approved in conversation (2026-10-14); implementation and
+      verification OPEN (S1).
 - [ ] D-05 / OD-B1, D-06, OD-B2 — deferred to before S2.
-- [ ] D-08 — deferred to before S1.
+- [x] D-08 — slice order approved in conversation on 2026-10-14 (design only); S1 implementation
+      still requires separate authorization.
 - [ ] OD-B7 — deferred to before S4/S5.
 - [ ] OD-B8 — open; enforcement remains BLOCKED.
 - [ ] D-09 — outside A3.6.
