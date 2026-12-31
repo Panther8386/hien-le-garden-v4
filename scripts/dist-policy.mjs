@@ -51,6 +51,7 @@ export const PRIVATE_ENTRIES = new Set([
   'package.json',
   'package-lock.json',
   'vitest.config.js',
+  'patches', // patch-package fixes applied on npm install
   '.gitignore',
   '.gitattributes',
   '.assetsignore',
